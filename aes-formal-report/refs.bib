@@ -1,0 +1,81 @@
+@article{BelkheyarBipBip2023,
+  author  = {Belkheyar, Yanis and Daemen, Joan and Dobraunig, Christoph and Ghosh, Santosh and Rasoolzadeh, Shahram},
+  title   = {{BipBip}: A Low-Latency Tweakable Block Cipher with Small Dimensions},
+  journal = {IACR Transactions on Cryptographic Hardware and Embedded Systems},
+  volume  = {2023},
+  number  = {1},
+  pages   = {326--368},
+  year    = {2023},
+  doi     = {10.46586/tches.v2023.i1.326-368},
+}
+
+@inproceedings{LemayC3,
+  author    = {LeMay, Michael and Rakshit, Joydeep and Deutsch, Sergej and Durham, David M. and Ghosh, Santosh and Nori, Anant V. and Gaur, Jayesh and Weiler, Andrew and Sultana, Salmin and Grewal, Karanvir and Kounavis, Michael E.},
+  title     = {Cryptographic Capability Computing},
+  booktitle = {MICRO-54: 54th Annual IEEE/ACM International Symposium on Microarchitecture},
+  year      = {2021},
+  pages     = {253--267},
+  doi       = {10.1145/3466752.3480076},
+}
+
+@book{DaemenRijmenAES,
+  author    = {Daemen, Joan and Rijmen, Vincent},
+  title     = {The Design of {Rijndael}: The Advanced Encryption Standard ({AES})},
+  edition   = {2},
+  publisher = {Springer},
+  year      = {2020},
+  doi       = {10.1007/978-3-662-60769-5},
+}
+
+@inproceedings{BorghoffPrince2012,
+  author    = {Borghoff, Julia and Canteaut, Anne and G{\"u}neysu, Tim and Kavun, Elif Bilge and Knezevic, Miroslav and Knudsen, Lars R. and Leander, Gregor and Nikov, Ventzislav and Paar, Christof and Rechberger, Christian and Rombouts, Peter and Thomsen, S{\o}ren S. and Yal{\c{c}}{\i}n, Tolga},
+  title     = {{PRINCE} -- A Low-Latency Block Cipher for Pervasive Computing Applications},
+  booktitle = {Advances in Cryptology -- ASIACRYPT 2012},
+  series    = {LNCS},
+  volume    = {7658},
+  pages     = {208--225},
+  year      = {2012},
+  publisher = {Springer},
+  doi       = {10.1007/978-3-642-34961-4_14},
+}
+
+@article{LiskovTweakable2011,
+  author  = {Liskov, Moses and Rivest, Ronald L. and Wagner, David},
+  title   = {Tweakable Block Ciphers},
+  journal = {Journal of Cryptology},
+  volume  = {24},
+  number  = {3},
+  pages   = {588--613},
+  year    = {2011},
+  doi     = {10.1007/s00145-010-9073-y},
+}
+
+@misc{BipBipReferenceCode,
+  author       = {{BipBip Designers}},
+  title        = {{BipBip} Reference Implementation},
+  howpublished = {Accompanying software for the {TCHES} 2023 paper},
+  year         = {2022},
+  note         = {C++ reference used for golden test vectors},
+}
+
+@misc{WangCryptanalysisBipBip2024,
+  author       = {Wang, et~al.},
+  title        = {Cryptanalysis of Full-Round {BipBip}},
+  year         = {2024},
+  note         = {Full-round attack at approximately \(2^{92}\) complexity; cited via BipBipCache discussion},
+}
+
+@misc{HiblerBipBipCache2025,
+  author       = {Hibler, Corbin and Hassan, Firas and McKanna, Eric},
+  title        = {{BipBipCache}: Pipeline-Aware Integration of Low-Latency Tweakable Encryption in an Embedded Cache Controller},
+  year         = {2025},
+  note         = {Technical report / manuscript describing the VHDL and FPGA prototype},
+}
+
+@misc{BipBipCacheRepo,
+  author       = {Hibler, Corbin and Hassan, Firas and McKanna, Eric},
+  title        = {{bipbip-cache} {VHDL} Source Repository},
+  year         = {2025},
+  howpublished = {Local research repository},
+  note         = {Path: \texttt{/home/tw1zzler/proj/research/bipbip-cache}; includes encryptor, decryptor, cache controller, and reference C++},
+}

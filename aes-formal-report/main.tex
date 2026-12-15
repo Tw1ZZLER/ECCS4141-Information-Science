@@ -1,0 +1,635 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{ebgaramond}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{setspace}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{caption}
+\usepackage{float}
+\usepackage{enumitem}
+\usepackage{csquotes}
+\usepackage{fancyhdr}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc}
+\usepackage[backend=biber,style=numeric,sorting=none,maxbibnames=99]{biblatex}
+\addbibresource{refs.bib}
+\usepackage{hyperref}
+\usepackage{xurl}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=black,
+  citecolor=black,
+  urlcolor=black
+}
+
+\onehalfspacing
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small BipBip: AES-Inspired Low-Latency TBC}
+\fancyhead[R]{\small ECCS 4141}
+\fancyfoot[C]{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\title{BipBip: An AES-Inspired Low-Latency Tweakable Block Cipher\\[0.4em]
+\large Research Assignment --- Exploring Modifications to AES}
+\author{Corbin Hibler}
+\date{ECCS 4141 Information Science \\[0.3em] \today}
+
+\begin{document}
+
+\begin{titlepage}
+  \centering
+  \vspace*{2.5cm}
+  {\LARGE\bfseries BipBip: An AES-Inspired Low-Latency\\[0.35em]
+  Tweakable Block Cipher\par}
+  \vspace{1.2cm}
+  {\large Research Assignment --- Exploring Modifications to AES\par}
+  \vspace{2cm}
+  {\large Corbin Hibler\par}
+  \vspace{1.5cm}
+  {\large ECCS 4141 Information Science\par}
+  \vspace{0.6cm}
+  {\large \today\par}
+  \vfill
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+%----------------------------------------------------------------------
+\section{Introduction}
+%----------------------------------------------------------------------
+
+In this course we studied the Advanced Encryption Standard (AES) as a
+substitution--permutation network (SPN): a sequence of nonlinear substitution,
+byte permutation, linear mixing over a finite field, round-key addition, and
+key expansion~\cite{DaemenRijmenAES}. Many published designs keep that SPN
+skeleton while changing the concrete building blocks---S-boxes, diffusion
+layers, key schedules, or round counts---to meet new performance or security
+goals.
+
+The paper selected for this assignment is Belkheyar et al.,
+\emph{BipBip: A Low-Latency Tweakable Block Cipher with Small Dimensions},
+published in TCHES 2023~\cite{BelkheyarBipBip2023}. BipBip is not a modified
+AES round function with a new lookup table. It is a purpose-built
+\emph{tweakable} block cipher (TBC)~\cite{LiskovTweakable2011} whose datapath
+still follows the same SPN roles as AES, but every component is redesigned for
+an uncommon constraint set: a \textbf{24-bit} block, a \textbf{40-bit} tweak, a
+\textbf{256-bit} master key, and decryption latency of about \textbf{3 cycles}
+at multi-gigahertz clock rates.
+
+Those dimensions come from Cryptographic Capability Computing
+(C$^3$)~\cite{LemayC3}. C$^3$ encrypts part of a 64-bit pointer so that software
+bugs such as buffer overflows are harder to exploit, without storing separate
+capability metadata. Of each pointer, 24 bits are encrypted and the remaining
+40 bits act as a public tweak (Figure~\ref{fig:c3-layout}). Pointers are
+encrypted infrequently (on allocation) but decrypted on every dereference
+inside the CPU pipeline, so decryption latency dominates.
+
+For related research work, BipBip was implemented in VHDL, verified against the
+designers' reference software, and integrated into an embedded cache controller
+(BipBipCache) simulated and synthesized in
+Vivado~\cite{HiblerBipBipCache2025,BipBipCacheRepo}. That hardware effort is
+used here as the Implementation and Simulation evidence for this course
+assignment. This report summarizes the TCHES design, maps each AES-style
+operation onto BipBip's rounds, describes that hardware implementation, and
+compares results with AES and with the paper's ASIC claims.
+
+\begin{figure}[H]
+  \centering
+  \begin{tikzpicture}[
+    font=\small,
+    box/.style={draw, minimum height=1.1cm, align=center, inner sep=4pt}
+  ]
+    \node[box, fill=gray!12, minimum width=1.8cm] (thi) {Tweak high\\6 bits};
+    \node[box, fill=black!8, minimum width=3.2cm, right=0 of thi] (p)
+      {\textbf{Encrypted}\\24 bits};
+    \node[box, fill=gray!12, minimum width=4.2cm, right=0 of p] (tlo)
+      {Tweak low\\34 bits};
+    \node[below=0.35cm of thi.south west, anchor=north west, font=\ttfamily\small]
+      {63\qquad 58};
+    \node[below=0.35cm of p.south, font=\ttfamily\small] {57\qquad\qquad 34};
+    \node[below=0.35cm of tlo.south east, anchor=north east, font=\ttfamily\small]
+      {33\qquad\qquad 0};
+  \end{tikzpicture}
+  \caption{C$^3$ pointer layout: 24-bit BipBip plaintext and 40-bit tweak
+  (adapted from Belkheyar et al.~\cite{BelkheyarBipBip2023}).}
+  \label{fig:c3-layout}
+\end{figure}
+
+%----------------------------------------------------------------------
+\section{Description of the Modified Algorithm}
+%----------------------------------------------------------------------
+
+\subsection{From AES components to BipBip}
+
+Table~\ref{tab:aes-map} maps the familiar AES round operations onto BipBip.
+The correspondence is structural: both ciphers alternate nonlinear layers,
+diffusion, and key mixing. The mathematics and dimensions differ because
+BipBip targets a 24-bit domain and a public tweak, whereas AES targets a
+128-bit block with a secret-key-only schedule.
+
+\begin{table}[H]
+  \centering
+  \caption{AES SPN roles versus BipBip building blocks.}
+  \label{tab:aes-map}
+  \begin{tabular}{@{}p{0.28\linewidth}p{0.66\linewidth}@{}}
+    \toprule
+    \textbf{AES operation} & \textbf{BipBip counterpart} \\
+    \midrule
+    SubBytes (8-bit S-box) &
+      Layer $S$: four parallel 6-bit bijective S-boxes (\emph{BipBipBox}) \\
+    ShiftRows &
+      Bit permutations $\pi_1$, $\pi_2$ (core) and $\pi_3$ (shell) \\
+    MixColumns (GF$(2^8)$ matrix) &
+      Linear mix $\theta_d$ in core rounds only:
+      $y_i \leftarrow x_i + x_{i+2} + x_{i+12}$ (indices mod~24) \\
+    AddRoundKey &
+      XOR of 24-bit data-round keys $k^i$ extracted from the tweak schedule \\
+    KeyExpansion &
+      Static selection of $\kappa_0$ (24-bit) and six 53-bit tweak-round keys
+      $\kappa_1,\ldots,\kappa_6$ from the 256-bit master key \\
+    Fixed 10/12/14 rounds &
+      Heterogeneous structure $\mathrm{BipBip}_{3,5,3}$:
+      3 shell + 5 core + 3 shell $= 11$ datapath rounds \\
+    No public tweak &
+      40-bit tweak expanded to a 53-bit nonlinear tweak schedule \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Parameters and high-level structure}
+
+A tweakable block cipher is a family of permutations
+$\widetilde{E}:\mathcal{K}\times\mathcal{T}\times\{0,1\}^n\to\{0,1\}^n$~\cite{LiskovTweakable2011}.
+For BipBip, $n=24$, $|\mathcal{T}|=40$, and $|\mathcal{K}|=256$. The designers
+specify \emph{decryption} first because that direction is latency-critical in
+C$^3$~\cite{BelkheyarBipBip2023}. Encryption is the inverse datapath with the
+tweak schedule run forward.
+
+The full cipher is denoted $\mathrm{BipBip}_{3,5,3}$: three lightweight
+\emph{shell} rounds $R'$, five stronger \emph{core} rounds $R$, and three
+final shell rounds $R'$. Figure~\ref{fig:datapath} sketches the decryptor
+datapath together with the parallel tweak schedule.
+
+\begin{figure}[H]
+  \centering
+  \begin{tikzpicture}[
+    font=\footnotesize,
+    >=Stealth,
+    blk/.style={draw, rounded corners=2pt, align=center, minimum height=0.7cm,
+                minimum width=1.55cm, inner sep=2pt},
+    arr/.style={->, thick}
+  ]
+    % Datapath
+    \node[blk, fill=gray!15] (c) {$C$};
+    \node[blk, right=0.35cm of c] (k0) {$+\kappa_0$};
+    \node[blk, right=0.35cm of k0, fill=blue!8] (rp1) {$R'$};
+    \node[blk, right=0.25cm of rp1] (k1) {$+k$};
+    \node[blk, right=0.25cm of k1, fill=blue!8] (rp2) {$R'\cdots$};
+    \node[blk, right=0.25cm of rp2, fill=orange!15] (r) {$R\times5$};
+    \node[blk, right=0.25cm of r, fill=blue!8] (rp3) {$R'\times3$};
+    \node[blk, right=0.35cm of rp3] (p) {$P$};
+    \foreach \a/\b in {c/k0,k0/rp1,rp1/k1,k1/rp2,rp2/r,r/rp3,rp3/p}
+      \draw[arr] (\a) -- (\b);
+
+    \node[above=0.15cm of r, font=\scriptsize\itshape]
+      {core rounds with $\theta_d$};
+    \node[above=0.15cm of rp1, font=\scriptsize\itshape] {shell};
+
+    % Tweak schedule
+    \node[blk, fill=gray!15, below=1.4cm of c] (t) {$T$};
+    \node[blk, right=0.35cm of t] (pad) {$T\|1\|0^{12}$};
+    \node[blk, right=0.35cm of pad, fill=green!12] (g) {$G/G'$};
+    \node[blk, right=0.35cm of g] (kap) {$+\kappa_i$};
+    \node[blk, right=0.35cm of kap, fill=green!12] (e) {$E_0,E_1$};
+    \node[blk, right=0.35cm of e] (ki) {$k^i$};
+    \foreach \a/\b in {t/pad,pad/g,g/kap,kap/e,e/ki}
+      \draw[arr] (\a) -- (\b);
+    \draw[arr, dashed] (ki.north) -- ++(0,0.55) -| (k1.south);
+
+    \node[left=0.05cm of c, font=\scriptsize\bfseries, rotate=90,
+          anchor=south] {datapath};
+    \node[left=0.05cm of t, font=\scriptsize\bfseries, rotate=90,
+          anchor=south] {tweak};
+  \end{tikzpicture}
+  \caption{Simplified BipBip decryptor: shell/core datapath and nonlinear
+  tweak schedule producing data-round keys (structure after
+  Belkheyar et al.~\cite{BelkheyarBipBip2023}).}
+  \label{fig:datapath}
+\end{figure}
+
+\subsection{Substitution layer (AES SubBytes analogue)}
+
+The nonlinear layer $S$ applies four parallel copies of a 6-bit bijective
+S-box called BipBipBox to the 24-bit state. Among 6-bit bijections realizable
+at gate depth~4, BipBipBox achieves maximum differential probability (DP) and
+linear potential (LP) of $2^{-4}$~\cite{BelkheyarBipBip2023}. That choice
+balances cryptographic strength against the ultra-low-latency Boolean
+implementation needed on the critical path. Algebraic degree is mostly~2 in
+the forward direction (some coordinates degree~3), which also facilitates
+masking if physical attacks matter in other applications.
+
+Unlike AES's single 8-bit Rijndael S-box based on inversion in GF$(2^8)$,
+BipBipBox is engineered as a composition of low-latency Boolean functions
+rather than a field inverse plus affine map.
+
+\subsection{Permutation and mixing (AES ShiftRows / MixColumns analogues)}
+
+Core rounds use
+\begin{equation}
+  R = \pi_2 \circ \theta_d \circ \pi_1 \circ S,
+\end{equation}
+where $\pi_1$ and $\pi_2$ are bit permutations and the linear mixing layer is
+\begin{equation}
+  (\theta_d(x))_i = x_i + x_{i+2 \bmod 24} + x_{i+12 \bmod 24},
+  \qquad i\in\{0,\ldots,23\}.
+\end{equation}
+Word-wise, $\theta_d$ has branch number~4 (optimal for 6-bit words), so
+differential trails through $2r$ core rounds activate at least $4r$
+S-boxes~\cite{BelkheyarBipBip2023}.
+
+Shell rounds omit the heavy mixer:
+\begin{equation}
+  R' = \pi_3 \circ S.
+\end{equation}
+They add cheap rounds that increase meet-in-the-middle cost without stretching
+the critical path as much as extra core rounds. This heterogeneous shell/core
+pattern is an intentional departure from AES's uniform round function.
+
+\subsection{Tweak schedule and key material (AES AddRoundKey / KeyExpansion analogues)}
+
+The 40-bit tweak $T$ is padded to a 53-bit state
+\begin{equation}
+  T^* = T \,\|\, 1 \,\|\, 0^{12}.
+\end{equation}
+Tweak-round functions are
+\begin{align}
+  G  &= \chi \circ \pi_5 \circ \theta_t \circ \pi_4, \\
+  G' &= \chi \circ \pi_5 \circ \theta'  \circ \pi_4,
+\end{align}
+with a Subterranean-style quadratic layer $\chi$ and linear mixes $\theta_t$
+or the lighter $\theta'$. From intermediate tweak states $x_i$, extractors
+produce 24-bit data-round keys:
+\begin{equation}
+  k^i = E_0(x_i),\qquad k^{i+1}=E_1(x_i)
+\end{equation}
+(even- and odd-indexed bits of the 53-bit state).
+
+From the 256-bit master key $K$, the key schedule selects one 24-bit whitening
+key $\kappa_0$ and six 53-bit tweak-round keys $\kappa_1,\ldots,\kappa_6$ by
+fixed bit positions (no iterative AES-style expansion). The oversized master
+key relative to the $\approx$96-bit security goal reduces key-bridging attacks
+and, in a pipelined ASIC, can cost fewer registers than regenerating evolving
+96-bit round keys each stage~\cite{BelkheyarBipBip2023}.
+
+\subsection{Encryption and decryption}
+
+\textbf{Decryption} (paper specification): apply whitening with $\kappa_0$, then
+alternate $R'$ or $R$ with data-round key addition for eleven rounds while the
+tweak schedule supplies $k^i$.
+
+\textbf{Encryption} (as reconstructed in our VHDL): run the tweak schedule
+forward to obtain the same round keys, then apply $\mathrm{inverse}(R)$ and
+$\mathrm{inverse}(R')$ in reverse order~\cite{HiblerBipBipCache2025}. The
+TCHES ASIC study reports unrolled encryption about $2.45\times$ slower and
+$1.88\times$ larger in gate count than decryption~\cite{BelkheyarBipBip2023};
+our FPGA pipelines use a 6-cycle encryptor and a 3-cycle decryptor for the
+same reason.
+
+\subsection{Security claim (high level)}
+
+The designers do not claim a 96-bit strong tweakable PRP. They bound the
+probability of correctly guessing an unqueried plaintext--ciphertext pair under
+a tweak, with terms in the number of queries $q$, per-tweak queries $q_{T_i}$,
+and time $t$ measured in evaluations of $E_K$ (with one L1-cache lookup counted
+as roughly one evaluation)~\cite{BelkheyarBipBip2023}. Preliminary analysis
+covers differential and linear trails, integrals, meet-in-the-middle, and
+Demirci--Sel\c{c}uk-style attacks; full-round cryptanalysis published later
+tightens the margin further~\cite{WangCryptanalysisBipBip2024}.
+
+\subsection{Worked example (verified vector)}
+
+Using the fixed test key derived from the ASCII string
+\texttt{SuperCoolBipBipPasswordForTestin} and the C$^3$-style packing of a
+64-bit word into 24-bit plaintext plus 40-bit tweak, one reference pair from
+our testbench is
+\begin{center}
+\texttt{input  0x10A93BE49ABCDEF0}
+$\rightarrow$
+\texttt{output 0x123456789ABCDEF0}
+\end{center}
+(encryptor direction in the verification table of
+Section~\ref{sec:results}). The lower bits that form part of the tweak
+passthrough are preserved in the word layout used by BipBipCache; only the
+24-bit middle slice is permuted by $\widetilde{E}$.
+
+%----------------------------------------------------------------------
+\section{Implementation}
+%----------------------------------------------------------------------
+
+\subsection{Languages, tools, and code provenance}
+
+The BipBipCache prototype implements BipBip in \textbf{VHDL} and was simulated
+and synthesized with \textbf{AMD Vivado 2025.2}, targeting a Xilinx Artix-7 FPGA
+(\texttt{xc7a35tcpg236-1} for utilization; board tests on a Nexys~A7
+XC7A100T)~\cite{HiblerBipBipCache2025}. Golden ciphertext/plaintext pairs come
+from the official BipBip C++ reference~\cite{BipBipReferenceCode}, compiled
+locally as \texttt{bipbip\_ref}.
+
+\textbf{Obtained from online / paper resources:}
+\begin{itemize}[leftmargin=*]
+  \item Algorithm specification and S-box definition from the TCHES
+    paper~\cite{BelkheyarBipBip2023};
+  \item C++ reference implementation used only as an oracle for test
+    vectors~\cite{BipBipReferenceCode}.
+\end{itemize}
+
+\textbf{Written or substantially modified in the BipBipCache research effort
+(prior work drawn on for this assignment):}
+\begin{itemize}[leftmargin=*]
+  \item Pipelined VHDL decryptor matching the published round structure;
+  \item VHDL encryptor obtained by inverting $R$ and $R'$ and scheduling the
+    tweak path forward (not published as RTL in the paper);
+  \item Direct-mapped cache controller with three BipBip instances (data
+    encrypt, data decrypt, tag decrypt) and the C$^3$ 24+40 bit packing of
+    each 64-bit word~\cite{HiblerBipBipCache2025,BipBipCacheRepo}.
+\end{itemize}
+
+Source trees live under the local repository
+\texttt{bipbip-cache}~\cite{BipBipCacheRepo} (components under
+\texttt{src/}, tests under \texttt{test/}, reference under
+\texttt{BipBip.cpp}). Lengthy listings are omitted here per the assignment
+guidelines; representative structure is the encryptor/decryptor hierarchy with
+submodules for $S$, $\theta_d$, $\pi_i$, $G/G'$, and extractors.
+
+\subsection{Cryptographic mapping in the cache}
+
+BipBip does not encrypt a full 64-bit cache word as a single block. Following
+C$^3$~\cite{LemayC3,BelkheyarBipBip2023}, each word $W$ is split as
+\begin{align*}
+  T &\leftarrow W[63{:}58] \,\|\, W[33{:}0] && \text{(40-bit tweak)}, \\
+  P &\leftarrow W[57{:}34] && \text{(24-bit plaintext)},
+\end{align*}
+and the stored word replaces $P$ with $\widetilde{E}_K^T(P)$ while tweak bits
+pass through. Tags are padded to 64~bits and decrypted for hit comparison.
+
+\subsection{Pipeline organization}
+
+Three concurrent instances serve the controller: a \textbf{6-cycle} data
+encryptor, a \textbf{3-cycle} data decryptor, and a \textbf{3-cycle} tag
+decryptor. On writes, the first three encryptor stages overlap tag decryption
+and hit detection, so the effective write commitment after hit verification is
+three additional cycles rather than a full six-cycle stall on the critical
+control path~\cite{HiblerBipBipCache2025}. Figure~\ref{fig:timing} summarizes
+the overlap.
+
+\begin{figure}[H]
+  \centering
+  \begin{tikzpicture}[
+    font=\small,
+    bar/.style={draw, minimum height=0.55cm, anchor=west, inner sep=2pt}
+  ]
+    \node at (0,1.2) {\textbf{Write path (cycles)}};
+    \foreach \x/\lab in {0/0,1.2/1,2.4/2,3.6/3,4.8/4,6.0/5,7.2/6}
+      \node[font=\scriptsize] at (\x,0.85) {\lab};
+
+    \fill[orange!25] (0,0.35) rectangle (7.2,0.75);
+    \node[font=\scriptsize] at (3.6,0.55) {encryptor pipeline (6 cycles)};
+
+    \fill[blue!20] (0,-0.15) rectangle (3.6,0.25);
+    \node[font=\scriptsize] at (1.8,0.05) {tag decrypt + hit};
+
+    \draw[thick,->] (3.6,-0.45) -- (3.6,-0.05);
+    \node[font=\scriptsize, anchor=west] at (3.75,-0.45) {hit known};
+    \draw[thick,->] (7.2,-0.45) -- (7.2,0.35);
+    \node[font=\scriptsize, anchor=west] at (7.35,-0.45) {store WE};
+  \end{tikzpicture}
+  \caption{Pipeline overlap on cache writes: encryptor latency is six cycles,
+  but hit detection completes at cycle~3~\cite{HiblerBipBipCache2025}.}
+  \label{fig:timing}
+\end{figure}
+
+%----------------------------------------------------------------------
+\section{Simulation Results}
+\label{sec:results}
+%----------------------------------------------------------------------
+
+\subsection{Functional verification against the reference}
+
+Encryptor and decryptor testbenches were checked against five official
+reference vectors (fixed test key). All reported \texttt{MATCH} in
+Vivado~\cite{HiblerBipBipCache2025}. Table~\ref{tab:vectors} lists the pairs
+used for the encryptor direction (ciphertext in, plaintext out).
+
+\begin{table}[H]
+  \centering
+  \caption{Reference verification vectors ($N=5$, all passed).}
+  \label{tab:vectors}
+  \begin{tabular}{@{}ll@{}}
+    \toprule
+    \textbf{Input} & \textbf{Expected output} \\
+    \midrule
+    \texttt{00CD22C000000000} & \texttt{0000000000000000} \\
+    \texttt{10A93BE49ABCDEF0} & \texttt{123456789ABCDEF0} \\
+    \texttt{FF7C6AEC76543210} & \texttt{FEDCBA9876543210} \\
+    \texttt{015D888400000000} & \texttt{0000000400000000} \\
+    \texttt{FFB9B073FFFFFFFF} & \texttt{FFFFFFFFFFFFFFFF} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Pipelined timing tests confirmed \textbf{6-cycle} encryption latency and
+\textbf{3-cycle} decryption latency, consistent with the decrypt-optimized
+asymmetry emphasized in the TCHES paper.
+
+\subsection{FPGA resource utilization}
+
+Post-implementation results on Artix-7 are summarized in
+Table~\ref{tab:fpga}. Cryptographic logic accounts for roughly 79\% of LUTs,
+showing that the cipher pipelines dominate area on a consumer-scale
+FPGA~\cite{HiblerBipBipCache2025}.
+
+\begin{table}[H]
+  \centering
+  \caption{Post-implementation resources on Artix-7
+  (\texttt{xc7a35tcpg236-1}, Vivado 2025.2).}
+  \label{tab:fpga}
+  \begin{tabular}{@{}lrr@{}}
+    \toprule
+    \textbf{Resource / module} & \textbf{Used} & \textbf{Utilization} \\
+    \midrule
+    Slice LUTs (total) & 3\,356 & 16.1\% of 20\,800 \\
+    \quad Data encryptor & 1\,185 & --- \\
+    \quad Data decryptor & 661 & --- \\
+    \quad Tag path (hit detector) & 818 & --- \\
+    Slice registers & 1\,500 & 3.6\% of 41\,600 \\
+    Block RAM tiles & 4 & 8.0\% of 50 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The larger encryptor LUT count matches the paper's observation that encryption
+is heavier than decryption when the tweak schedule and inverse rounds are
+unrolled or deeply pipelined.
+
+\subsection{Board-level round-trip}
+
+Table~\ref{tab:hw} shows one Nexys~A7 round-trip: plaintext encrypts to
+ciphertext in the cache array and decrypts back correctly. Middle-slice bits
+change under BipBip while tweak-passthrough fields remain visible in the stored
+word (e.g., lower bits of the data word).
+
+\begin{table}[H]
+  \centering
+  \caption{Hardware round-trip on Nexys~A7.}
+  \label{tab:hw}
+  \begin{tabular}{@{}lll@{}}
+    \toprule
+    \textbf{Stage} & \textbf{Tag} & \textbf{Data} \\
+    \midrule
+    Plaintext input &
+      \texttt{0x00000000ABCD1234} & \texttt{0x0123456789ABCDEF} \\
+    Stored ciphertext &
+      \texttt{0x03FC3D94ABCD1234} & \texttt{0x0008C70789ABCDEF} \\
+    Decrypted output &
+      \texttt{0x00000000ABCD1234} & \texttt{0x0123456789ABCDEF} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Comparison with AES (and Prince)}
+
+We did not re-implement AES in the same VHDL cache for a cycle-accurate bake-off:
+AES-128 operates on 128-bit blocks with ten uniform rounds and no tweak, so
+``same testing conditions'' are not meaningful for C$^3$-style 24-bit slices.
+Table~\ref{tab:compare} therefore compares \emph{design targets} and published
+metrics. Prince numbers are from the same Intel 10\,nm study as
+BipBip~\cite{BelkheyarBipBip2023}; AES figures are standard parameters from the
+AES specification~\cite{DaemenRijmenAES}.
+
+\begin{table}[H]
+  \centering
+  \caption{Parameter and performance comparison (unequal goals by design).}
+  \label{tab:compare}
+  \small
+  \begin{tabular}{@{}lccc@{}}
+    \toprule
+    & \textbf{AES-128} & \textbf{BipBip} & \textbf{Prince} \\
+    \midrule
+    Block size & 128 bits & 24 bits & 64 bits \\
+    Tweak & none & 40 bits & none (key whitening) \\
+    Master key & 128 bits & 256 bits & 128 bits \\
+    Rounds & 10 (uniform) & 11 (shell/core) & 12 \\
+    Primary goal & general cipher & 3-cycle decrypt & low latency \\
+    ASIC critical path (paper) & --- &
+      Dec 622\,ps / Enc 1523\,ps & 853\,ps \\
+    ASIC area (GE, paper) & --- &
+      Dec 5\,741 / Enc 10\,776 & 7\,542 \\
+    Our FPGA latency & --- &
+      Enc 6 / Dec 3 cycles & --- \\
+    Our FPGA LUTs (full cache) & --- & 3\,356 & --- \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\textbf{Interpretation.} Relative to AES, BipBip shrinks the block, introduces
+a nonlinear public tweak schedule in place of AES KeyExpansion, replaces
+GF$(2^8)$ MixColumns with a shallow binary mixer, and uses heterogeneous
+rounds. Those changes buy pipeline-friendly decryption at the cost of a tiny
+codebook per tweak and a lower security claim ($\approx$96-bit guessing bound
+rather than AES's 128-bit key strength). Relative to Prince in the TCHES ASIC
+table, BipBip decryption is about 27\% shorter in critical path and about 24\%
+smaller in area under the authors' comparison assumptions~\cite{BelkheyarBipBip2023}.
+Our FPGA results support the qualitative claim that decryption can be made
+substantially cheaper than encryption in cycle count and LUT usage, even though
+we target Artix-7 at 100\,MHz rather than a 4.5\,GHz 10\,nm ASIC.
+
+Avalanche / plaintext-sensitivity experiments in the AES sense are constrained
+by the 24-bit domain: for a fixed tweak the codebook has only $2^{24}$ entries,
+so classical multi-round avalanche plots are less informative than for AES-128.
+Functional MATCH against the reference and end-to-end cache round-trips are the
+primary correctness evidence we report.
+
+%----------------------------------------------------------------------
+\section{Discussion and Conclusion}
+%----------------------------------------------------------------------
+
+\subsection{Agreement with the research paper}
+
+Our Vivado simulations and board tests agree with the TCHES paper on the points
+we can check in FPGA form:
+\begin{itemize}[leftmargin=*]
+  \item Correctness of the specified decryptor structure against the reference
+    software;
+  \item Feasibility of a shallow decrypt pipeline (3 cycles in our controller);
+  \item Clear encrypt/decrypt asymmetry (6 vs.\ 3 cycles; roughly $1.8\times$
+    more LUTs for the data encryptor than the data decryptor).
+\end{itemize}
+We cannot reproduce the paper's 4.5\,GHz / 223\,ps ASIC timing on Artix-7; those
+claims remain technology-specific. We also did not repeat the full
+cryptanalytic study; we treat the published security discussion---and later
+full-round analysis~\cite{WangCryptanalysisBipBip2024}---as context for
+limitations rather than as results we re-derived.
+
+\subsection{Advantages}
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Latency-oriented SPN redesign:} shell/core rounds, 6-bit
+    low-depth S-boxes, and a wide nonlinear tweak schedule address C$^3$'s
+    constraints in ways AES cannot without truncating the block and rebuilding
+    diffusion.
+  \item \textbf{Tweak binding:} the 40-bit tweak diversifies the permutation
+    without changing the master key---natural for pointer or address context.
+  \item \textbf{Integration:} our cache prototype shows that encryptor latency
+    need not fully appear as write penalty when overlapped with tag decryption.
+\end{itemize}
+
+\subsection{Disadvantages and limitations}
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Tiny block:} per-tweak codebook attacks and DDT reconstruction
+    are realistic concerns that AES's 128-bit block avoids.
+  \item \textbf{Decrypt-centric design:} encryption is intentionally slower and
+    larger; applications that need symmetric latency should look elsewhere
+    (or accept software/IS A encryption as the paper suggests).
+  \item \textbf{Security margin:} the claim is an application-centric guessing
+    bound near 96~bits, not an AES-class STPRP story; subsequent cryptanalysis
+    further reduces comfort~\cite{WangCryptanalysisBipBip2024}.
+  \item \textbf{Partial word encryption in our cache:} only 24 bits per 64-bit
+    word are strongly permuted; set indices remain cleartext; side-channel
+    resistance was out of scope~\cite{HiblerBipBipCache2025}.
+\end{itemize}
+
+\subsection{What we learned}
+
+Working through BipBip made the AES lecture material concrete: SubBytes,
+diffusion, and key mixing are \emph{roles}, not fixed algorithms. Changing the
+S-box width, replacing MixColumns with a shallow XOR mixer, and moving key
+diversification into a tweak schedule produces a cipher that looks nothing like
+AES bit-for-bit yet is recognizably the same SPN idea under extreme latency and
+domain constraints. Implementing the encryptor from a decryptor-only
+specification also showed how incomplete publication of one direction forces
+careful inversion of each layer---including verifying that layers such as
+$\theta'$ remain invertible on the constrained tweak state.
+
+The assignment objective is not to prove BipBip ``better'' than AES. Under
+general-purpose 128-bit encryption, AES remains the appropriate baseline.
+Under C$^3$-style pointer sealing, BipBip's modifications illustrate how each
+AES-like component can be specialized---and what security and engineering costs
+that specialization incurs.
+
+%----------------------------------------------------------------------
+\section*{Author contributions}
+%----------------------------------------------------------------------
+
+Everything was done by me, Corbin Hibler.
+
+\printbibliography[title={References}]
+
+\end{document}
